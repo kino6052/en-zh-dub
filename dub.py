@@ -306,12 +306,21 @@ def build_track_ffmpeg(cues, video_dur, out_wav):
 
 def mux(video, dub_wav, out_mp4, duck_db, mode="replace"):
     """Replace the original audio, or (mode="duck") duck it under the dub and mix."""
-    if mode == "replace":
-        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", video, "-i", dub_wav,
-                        "-map", "0:v", "-map", "1:a", "-c:v", "copy",
-                        "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
-                        out_mp4], check=True)
-        log(f"D mux: {out_mp4} (original audio dropped)")
+    if mode in ("replace", "both"):
+        args = ["ffmpeg", "-v", "error", "-y", "-i", video, "-i", dub_wav,
+                "-map", "0:v", "-map", "1:a"]
+        if mode == "both":  # keep the English as a second, selectable track
+            args += ["-map", "0:a"]
+        subprocess.run(args + ["-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
+                               "-ar", "48000", "-ac", "2",
+                               "-metadata:s:a:0", "title=中文配音",
+                               "-metadata:s:a:0", "language=zho",
+                               "-disposition:a:0", "default"]
+                       + (["-metadata:s:a:1", "title=original",
+                           "-metadata:s:a:1", "language=eng",
+                           "-disposition:a:1", "0"] if mode == "both" else [])
+                       + [out_mp4], check=True)
+        log(f"D mux: {out_mp4} ({'Chinese default + original track' if mode == 'both' else 'original audio dropped'})")
         return
     linear = 10 ** (duck_db / 20.0)
     graph = (f"[0:a]aresample=48000[orig];"
@@ -354,8 +363,8 @@ def main():
                     help="cap on atempo; longer lines are trimmed instead")
     ap.add_argument("--duck-db", type=float, default=-15, help="how much the original drops")
     ap.add_argument("--mixer", choices=("ffmpeg", "numpy"), default="ffmpeg")
-    ap.add_argument("--mode", choices=("replace", "duck"), default="replace",
-                    help="replace: Chinese only; duck: keep the original underneath")
+    ap.add_argument("--mode", choices=("both", "replace", "duck"), default="both",
+                    help="both: Chinese default + original track; replace: Chinese only; duck: mix")
     ap.add_argument("--rate", default=DEFAULTS["rate"], help="edge-tts speaking rate, e.g. +12%%")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0, help="first N cues only (testing)")
