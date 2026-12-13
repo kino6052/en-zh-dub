@@ -259,6 +259,51 @@ def build_track(cues, video_dur, out_wav):
     return out_wav
 
 
+def build_track_ffmpeg(cues, video_dur, out_wav):
+    """Same timeline, built by ffmpeg instead of numpy: one adelay per cue, one amix.
+
+    Faster to reason about and it streams; the graph gets long, so cues are mixed in
+    groups of 64 and the group mixes are mixed again.
+    """
+    placed = [c for c in cues if c.get("dub")]
+    groups = [placed[i:i + 64] for i in range(0, len(placed), 64)]
+    parts = []
+    for gi, group in enumerate(groups):
+        args, graph, labels = [], [], []
+        for k, c in enumerate(group):
+            args += ["-i", c["dub"]["wav"]]
+            ms = int(c["start"] * 1000)
+            graph.append(f"[{k}:a]aresample={RATE},aformat=sample_fmts=s16:channel_layouts=mono,"
+                         f"adelay={ms}:all=1[c{k}]")
+            labels.append(f"[c{k}]")
+        graph.append(f"{''.join(labels)}amix=inputs={len(group)}:duration=longest:"
+                     f"normalize=0,apad=whole_dur={video_dur:.3f}[g{gi}]")
+        part = os.path.join(os.path.dirname(out_wav), f"part{gi}.wav")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", *args,
+                        "-filter_complex", ";".join(graph), "-map", f"[g{gi}]",
+                        "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", part], check=True)
+        parts.append(part)
+    if len(parts) == 1:
+        os.replace(parts[0], out_wav)
+    else:
+        args, graph, labels = [], [], []
+        for k, part in enumerate(parts):
+            args += ["-i", part]
+            labels.append(f"[{k}:a]")
+        graph.append(f"{''.join(labels)}amix=inputs={len(parts)}:duration=longest:normalize=0[m]")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", *args, "-filter_complex", ";".join(graph),
+                        "-map", "[m]", "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le",
+                        out_wav], check=True)
+        for part in parts:
+            os.remove(part)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", out_wav,
+                    "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-ar", str(RATE),
+                    "-ac", "1", "-c:a", "pcm_s16le", out_wav + ".norm.wav"], check=True)
+    os.replace(out_wav + ".norm.wav", out_wav)
+    log(f"D track: {len(placed)} cues in {len(groups)} ffmpeg mix(es) -> {out_wav}")
+    return out_wav
+
+
 def mux(video, dub_wav, out_mp4, duck_db, mode="replace"):
     """Replace the original audio, or (mode="duck") duck it under the dub and mix."""
     if mode == "replace":
@@ -308,6 +353,7 @@ def main():
     ap.add_argument("--max-stretch", type=float, default=DEFAULTS["max_stretch"],
                     help="cap on atempo; longer lines are trimmed instead")
     ap.add_argument("--duck-db", type=float, default=-15, help="how much the original drops")
+    ap.add_argument("--mixer", choices=("ffmpeg", "numpy"), default="ffmpeg")
     ap.add_argument("--mode", choices=("replace", "duck"), default="replace",
                     help="replace: Chinese only; duck: keep the original underneath")
     ap.add_argument("--rate", default=DEFAULTS["rate"], help="edge-tts speaking rate, e.g. +12%%")
@@ -347,7 +393,8 @@ def main():
         cues = stage_dub(cues, args.voice, args.max_stretch, work, jobs=args.jobs, rate=args.rate)
 
     dur = probe(args.video)
-    dub_wav = build_track(cues, dur, os.path.join(args.out, "dub.wav"))
+    build = build_track_ffmpeg if args.mixer == "ffmpeg" else build_track
+    dub_wav = build(cues, dur, os.path.join(args.out, "dub.wav"))
     json.dump({"cues": cues, "voice": args.voice, "max_stretch": args.max_stretch},
               open(os.path.join(args.out, "dub.json"), "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)
