@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Dub an English video into Chinese.
+
+Speech recognition -> faithful translation -> edge-tts -> fit to the cue ->
+mix over the (ducked) original track -> one MP4.
+
+The fitting rule is deliberate: a Chinese line that is longer than its slot is
+sped up with atempo, capped at --max-stretch; whatever still does not fit is
+trimmed and logged. Nothing ever drifts out of sync with the picture.
+"""
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+import wave
+from concurrent.futures import ThreadPoolExecutor
+
+RATE = 24000
+DEFAULTS = {"voice": "zh-CN-YunxiNeural", "max_stretch": 1.25, "batch": 40,
+            "rate": "+12%"}  # Chinese runs longer than English; start a bit faster
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+# ------------------------------------------------------------------ audio in
+def probe(path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=nw=1:nk=1", path], capture_output=True, text=True, check=True)
+    return float(out.stdout.strip())
+
+
+def wav16k(path, out):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", path, "-ac", "1",
+                    "-ar", "16000", "-c:a", "pcm_s16le", out], check=True)
+    return out
+
+
+def load_wav(path):
+    import numpy as np
+    with wave.open(path, "rb") as w:
+        assert w.getframerate() == RATE, f"{path} is {w.getframerate()} Hz, expected {RATE}"
+        pcm = w.readframes(w.getnframes())
+    return np.frombuffer(pcm, dtype="<i2")
+
+
+def write_wav(path, samples):
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes(samples.astype("<i2").tobytes())
+    return path
+
+
+# ------------------------------------------------------------------ A: asr
+def transcribe(video, workdir, model_name="small"):
+    """English speech -> [{n, start, end, en}]. Word timings are kept for the log."""
+    from faster_whisper import WhisperModel
+    os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+    import numpy as np
+    wav = wav16k(video, os.path.join(workdir, "src16k.wav"))
+    # hand whisper an array, not a path: this PyAV build rejects faster-whisper's av.open call
+    with wave.open(wav, "rb") as w:
+        pcm = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
+    model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    segments, _ = model.transcribe(pcm.astype(np.float32) / 32768.0, language="en",
+                                   beam_size=5, vad_filter=True, word_timestamps=True)
+    cues = []
+    for i, s in enumerate(segments, 1):
+        text = s.text.strip()
+        if not text:
+            continue
+        cues.append({"n": i, "start": round(s.start, 3), "end": round(s.end, 3),
+                     "en": text,
+                     "words": [{"w": w.word, "s": round(w.start, 3), "e": round(w.end, 3),
+                                "p": round(w.probability, 3)} for w in (s.words or [])]})
+    log(f"A asr: {len(cues)} cues from {probe(video):.0f}s")
+    return cues
+
+
+# ------------------------------------------------------------------ B: translate
+class Translator:
+    """OpenAI-compatible endpoint. Disabled (and the run fails loudly) without one."""
+
+    def __init__(self, base=None, model=None, key=None):
+        self.base = (base or os.environ.get("OPENAI_BASE_URL") or "").rstrip("/")
+        self.key = key or os.environ.get("OPENAI_API_KEY") or ""
+        self.model = model or os.environ.get("OPENAI_MODEL") or "gpt-4o-mini"
+        self.on = bool(self.base and self.key)
+
+    def ask(self, prompt, timeout=180):
+        body = json.dumps({"model": self.model, "temperature": 0,
+                           "messages": [{"role": "user", "content": prompt}],
+                           "reasoning_effort": "none"}).encode()
+        req = urllib.request.Request(f"{self.base}/chat/completions", data=body,
+                                     headers={"Content-Type": "application/json",
+                                              "Authorization": f"Bearer {self.key}"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            msg = json.loads(resp.read())["choices"][0]["message"]
+        return msg.get("content") or msg.get("reasoning_content") or ""
+
+
+def parse_json(text):
+    raw = re.sub(r"```(?:json)?|```", "", text or "").strip()
+    m = re.search(r"[\[{].*[\]}]", raw, re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(0))
+    except Exception:
+        return None
+
+
+def context_of(cues, tr, sample_n=40):
+    step = max(1, len(cues) // sample_n)
+    sample = "\n".join(c["en"] for c in cues[::step][:sample_n])
+    return tr.ask("Here is a sample of an English video's transcript:\n" + sample +
+                  "\n\nIn 3 sentences: what is the video about, who is speaking, and any "
+                  "proper nouns (people, companies, products) that must be translated "
+                  "consistently. Output only those sentences.", timeout=120).strip()
+
+
+def translate_batch(batch, ctx, tr):
+    lines = "\n".join(f"{c['n']}|{c['en']}" for c in batch)
+    out = tr.ask(
+        "Context:\n" + ctx + "\n\n"
+        "Translate these English subtitle lines into spoken Chinese, faithfully and completely.\n"
+        "Rules: keep every piece of information; do not add, explain or summarise; keep it "
+        "speakable aloud in one breath; keep proper nouns in their usual Chinese form, leaving "
+        "brands that Chinese audiences say in English in English (OpenAI, GPT).\n"
+        "Format: JSON array [{\"n\": line number, \"zh\": translation}].\n\n" + lines)
+    data = parse_json(out)
+    return data if isinstance(data, list) else []
+
+
+def stage_translate(cues, ctx, tr, jobs=4, batch=DEFAULTS["batch"]):
+    batches = [cues[i:i + batch] for i in range(0, len(cues), batch)]
+    log(f"B translate: {len(batches)} batches of {batch}")
+
+    def work(b):
+        for attempt in (1, 2):
+            try:
+                got = translate_batch(b, ctx, tr)
+                if got:
+                    return {str(x.get("n")): str(x.get("zh", "")).strip() for x in got}
+            except Exception as e:
+                log(f"B batch retry {attempt}: {type(e).__name__}")
+        return {}
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        parts = list(pool.map(work, batches))
+    by_n = {}
+    for p in parts:
+        by_n.update(p)
+    missing = 0
+    for c in cues:
+        zh = by_n.get(str(c["n"]), "") or c.get("zh") or ""  # keep an earlier translation
+        c["zh"] = zh
+        if not zh:
+            missing += 1
+    log(f"B translate: {len(cues) - missing}/{len(cues)} translated, {missing} empty")
+    return cues
+
+
+# ------------------------------------------------------------------ C: tts + fit
+async def _say(text, voice, path, rate="+0%"):
+    import edge_tts
+    await edge_tts.Communicate(text, voice, rate=rate).save(path)
+
+
+def tts_cue(cue, voice, workdir, rate=DEFAULTS["rate"]):
+    mp3 = os.path.join(workdir, f"c{cue['n']:05d}.mp3")
+    if not os.path.exists(mp3) or os.path.getsize(mp3) < 1000:
+        asyncio.run(_say(cue["zh"], voice, mp3, rate))
+    return mp3, probe(mp3)
+
+
+def fit_cue(cue, mp3, dur, max_stretch, workdir):
+    """Return a wav of exactly the cue's length, sped up if needed, trimmed if desperate."""
+    slot = max(0.2, cue["end"] - cue["start"])
+    atempo = 1.0
+    if dur > slot:
+        atempo = min(dur / slot, max_stretch)
+    out = os.path.join(workdir, f"f{cue['n']:05d}.wav")
+    filters = [f"atempo={atempo:.4f}"] if atempo > 1.001 else []
+    filters += [f"aresample={RATE}", "aformat=sample_fmts=s16:channel_layouts=mono"]
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", mp3, "-t", f"{slot:.3f}",
+                    "-af", ",".join(filters) if filters else "anull",
+                    "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", out], check=True)
+    fitted = probe(out)
+    return out, {"dur": round(dur, 3), "slot": round(slot, 3), "atempo": round(atempo, 3),
+                 "kept": round(fitted, 3), "trimmed": round(max(0.0, dur / max(atempo, 1e-6) - slot), 3)}
+
+
+def stage_dub(cues, voice, max_stretch, workdir, jobs=4, limit=0, rate=DEFAULTS["rate"]):
+    work = [c for c in cues if c.get("zh")]
+    if limit:
+        work = work[:limit]
+    log(f"C tts: {len(work)} cues with {voice}")
+
+    def work_one(c):
+        try:
+            mp3, dur = tts_cue(c, voice, workdir, rate)
+            wav, meta = fit_cue(c, mp3, dur, max_stretch, workdir)
+            return c["n"], wav, meta
+        except Exception as e:
+            log(f"C cue {c['n']} failed: {type(e).__name__}")
+            return c["n"], None, None
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        done = list(pool.map(work_one, work))
+    by_n = {c["n"]: c for c in cues}
+    for n, wav, meta in done:
+        if wav:
+            by_n[n]["dub"] = {"wav": wav, **meta}
+    stretched = sum(1 for c in cues if c.get("dub", {}).get("atempo", 1) > 1.001)
+    clipped = sum(1 for c in cues if c.get("dub", {}).get("trimmed", 0) > 0.05)
+    log(f"C tts: {sum(1 for c in cues if c.get('dub'))} rendered, "
+        f"{stretched} stretched, {clipped} still too long after the cap")
+    return cues
+
+
+# ------------------------------------------------------------------ D: assemble
+def build_track(cues, video_dur, out_wav):
+    """Lay every fitted cue at its start time on a silent timeline."""
+    import numpy as np
+    total = int(video_dur * RATE) + RATE
+    track = np.zeros(total, dtype=np.int32)
+    placed = 0
+    for c in cues:
+        d = c.get("dub")
+        if not d:
+            continue
+        samples = load_wav(d["wav"]).astype(np.int32)
+        at = int(c["start"] * RATE)
+        end = min(total, at + len(samples))
+        track[at:end] += samples[:end - at]
+        placed += 1
+    # edge-tts lands around -7 dBFS, so the dub sat well under the original narration
+    # and sounded missing. Normalise the whole bed, up or down, to a fixed headroom.
+    peak = max(1, int(abs(track).max()))
+    track = track * (0.55 * 32767 / peak)
+    write_wav(out_wav, track.clip(-32768, 32767).astype("<i2"))
+    log(f"D track: {placed} cues on a {video_dur:.0f}s timeline -> {out_wav}")
+    return out_wav
+
+
+def mux(video, dub_wav, out_mp4, duck_db):
+    """Duck the original under the dub and mix. sidechaincompress keys off the dub."""
+    linear = 10 ** (duck_db / 20.0)
+    graph = (f"[0:a]aresample=48000[orig];"
+             f"[1:a]aresample=48000[dub];"
+             f"[orig][dub]sidechaincompress=threshold=0.03:ratio={1/linear:.2f}:"
+             f"attack=15:release=350[ducked];"
+             f"[ducked][dub]amix=inputs=2:duration=first:normalize=0,"
+             f"alimiter=limit=0.95,volume=0.89[mix]")  # sum of two near-full-scale tracks clips without it
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", video, "-i", dub_wav,
+                    "-filter_complex", graph, "-map", "0:v", "-map", "[mix]",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ac", "2",
+                    out_mp4], check=True)
+    log(f"D mux: {out_mp4}")
+
+
+def write_triple(cues, path):
+    """The three parallel texts: Chinese, pinyin, English — one SRT, three lines per cue."""
+    from pypinyin import pinyin, Style
+
+    def ts(t):
+        return f"{int(t // 3600):02d}:{int(t % 3600 // 60):02d}:{t % 60:06.3f}".replace(".", ",")
+
+    blocks = []
+    for c in cues:
+        if not c.get("zh"):
+            continue
+        py = " ".join(x[0] for x in pinyin(c["zh"], style=Style.TONE))
+        blocks.append(f"{c['n']}\n{ts(c['start'])} --> {ts(c['end'])}\n{c['zh']}\n{py}\n{c['en']}\n")
+    open(path, "w", encoding="utf-8").write("\n".join(blocks))
+    log(f"D subs: {len(blocks)} cues -> {path}")
+
+
+# ------------------------------------------------------------------ main
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--video", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--voice", default=DEFAULTS["voice"])
+    ap.add_argument("--max-stretch", type=float, default=DEFAULTS["max_stretch"],
+                    help="cap on atempo; longer lines are trimmed instead")
+    ap.add_argument("--duck-db", type=float, default=-15, help="how much the original drops")
+    ap.add_argument("--rate", default=DEFAULTS["rate"], help="edge-tts speaking rate, e.g. +12%%")
+    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--limit", type=int, default=0, help="first N cues only (testing)")
+    ap.add_argument("--transcript", help="reuse an existing transcript json instead of ASR")
+    ap.add_argument("--model", default="small", help="whisper model for English ASR")
+    ap.add_argument("--no-mux", action="store_true")
+    ap.add_argument("--remix", action="store_true",
+                    help="skip translate and tts, reuse dub.json cue audio (fast iteration on levels)")
+    args = ap.parse_args()
+
+    os.makedirs(args.out, exist_ok=True)
+    work = os.path.join(args.out, "work")
+    os.makedirs(work, exist_ok=True)
+    tr = Translator()
+    if not tr.on:
+        sys.exit("no LLM endpoint: set OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL")
+
+    if args.transcript:
+        cues = json.load(open(args.transcript, encoding="utf-8"))
+        cues = cues["cues"] if isinstance(cues, dict) else cues
+        log(f"A asr: reused {len(cues)} cues from {args.transcript}")
+    else:
+        cues = transcribe(args.video, work, args.model)
+    if args.limit:
+        cues = cues[:args.limit]
+
+    if args.remix:
+        for c in cues:
+            c["dub"] = {"wav": c["dub"]["wav"]} if c.get("dub") else {}
+        log(f"C tts: --remix, reusing {sum(1 for c in cues if c.get('dub'))} fitted cues")
+    else:
+        ctx = context_of(cues, tr)
+        log("B context: " + " ".join(ctx.split())[:160])
+        cues = stage_translate(cues, ctx, tr, jobs=args.jobs)
+        cues = stage_dub(cues, args.voice, args.max_stretch, work, jobs=args.jobs, rate=args.rate)
+
+    dur = probe(args.video)
+    dub_wav = build_track(cues, dur, os.path.join(args.out, "dub.wav"))
+    json.dump({"cues": cues, "voice": args.voice, "max_stretch": args.max_stretch},
+              open(os.path.join(args.out, "dub.json"), "w", encoding="utf-8"),
+              ensure_ascii=False, indent=1)
+    write_triple(cues, os.path.join(args.out, "triple.srt"))
+    if not args.no_mux:
+        mux(args.video, dub_wav, os.path.join(args.out, "dubbed.mp4"), args.duck_db)
+
+
+if __name__ == "__main__":
+    main()
