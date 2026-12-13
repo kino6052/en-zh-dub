@@ -322,16 +322,17 @@ def mux(video, dub_wav, out_mp4, duck_db, mode="replace"):
                        + [out_mp4], check=True)
         log(f"D mux: {out_mp4} ({'Chinese default + original track' if mode == 'both' else 'original audio dropped'})")
         return
-    linear = 10 ** (duck_db / 20.0)
-    graph = (f"[0:a]aresample=48000[orig];"
-             f"[1:a]aresample=48000[dub];"
-             f"[orig][dub]sidechaincompress=threshold=0.03:ratio={1/linear:.2f}:"
-             f"attack=15:release=350[ducked];"
-             f"[ducked][dub]amix=inputs=2:duration=first:normalize=0,"
-             f"alimiter=limit=0.95,volume=0.89[mix]")  # sum of two near-full-scale tracks clips without it
+    # Background + voice: the dub keys a compressor on the original, so the music and
+    # room tone stay audible between lines and drop out of the way under the Chinese.
+    graph = ("[0:a]aresample=48000:async=1[orig];"
+             "[1:a]aresample=48000:async=1[dub];"
+             "[orig][dub]sidechaincompress=threshold=0.02:ratio=12:attack=8:release=350[bg];"
+             "[bg][dub]amix=inputs=2:duration=first:normalize=0:weights=1 1.8,"
+             "alimiter=limit=0.95[mix]")
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", video, "-i", dub_wav,
                     "-filter_complex", graph, "-map", "0:v", "-map", "[mix]",
                     "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ac", "2",
+                    "-metadata:s:a:0", "language=zho", "-metadata:s:a:0", "title=中文配音+原声",
                     out_mp4], check=True)
     log(f"D mux: {out_mp4}")
 
@@ -363,7 +364,7 @@ def main():
                     help="cap on atempo; longer lines are trimmed instead")
     ap.add_argument("--duck-db", type=float, default=-15, help="how much the original drops")
     ap.add_argument("--mixer", choices=("ffmpeg", "numpy"), default="ffmpeg")
-    ap.add_argument("--mode", choices=("both", "replace", "duck"), default="both",
+    ap.add_argument("--mode", choices=("duck", "both", "replace"), default="duck",
                     help="both: Chinese default + original track; replace: Chinese only; duck: mix")
     ap.add_argument("--rate", default=DEFAULTS["rate"], help="edge-tts speaking rate, e.g. +12%%")
     ap.add_argument("--jobs", type=int, default=4)
