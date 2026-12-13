@@ -324,11 +324,13 @@ def mux(video, dub_wav, out_mp4, duck_db, mode="replace"):
         return
     # Background + voice: the dub keys a compressor on the original, so the music and
     # room tone stay audible between lines and drop out of the way under the Chinese.
-    graph = ("[0:a]aresample=48000:async=1[orig];"
-             "[1:a]aresample=48000:async=1[dub];"
-             "[orig][dub]sidechaincompress=threshold=0.02:ratio=12:attack=8:release=350[bg];"
-             "[bg][dub]amix=inputs=2:duration=first:normalize=0:weights=1 1.8,"
-             "alimiter=limit=0.95[mix]")
+    # The dub feeds two filters (the sidechain and the mixer), so it MUST be split:
+    # a filter output can only be consumed once, and reusing the label silently produced
+    # an English-only mix. Everything here is measured, not assumed.
+    graph = ("[0:a]aresample=48000[orig];"
+             "[1:a]aresample=48000,volume=2.0,asplit=2[d1][d2];"
+             "[orig][d1]sidechaincompress=threshold=0.005:ratio=20:attack=5:release=250[bg];"
+             "[bg][d2]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[mix]")
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", video, "-i", dub_wav,
                     "-filter_complex", graph, "-map", "0:v", "-map", "[mix]",
                     "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ac", "2",

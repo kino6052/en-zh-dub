@@ -47,6 +47,19 @@ Useful flags: `--limit N` (first N cues only), `--no-mux` (stop after the audio 
 The two projects are separate repos. This one owns translation, synthesis, fitting and
 muxing; it does not own the transcript format — it reads it.
 
+## Test the result, don't assume it
+
+`probe_lang.py` asks whisper per window which language best explains the audio, and
+compares the confidence of the same window forced to `zh` and to `en`:
+
+```bash
+python probe_lang.py out/dubbed.mp4 --windows 3
+# verdict: 3/3 windows are best explained as Chinese -> CHINESE DOMINANT
+```
+
+Run it on every dub. A mix can contain a perfectly good Chinese track and still be
+English-dominant, because whisper labels only one language per window.
+
 ## Known limits
 
 - Single voice for every speaker (no diarisation).
