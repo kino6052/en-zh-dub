@@ -249,12 +249,25 @@ def build_track(cues, video_dur, out_wav):
     peak = max(1, int(abs(track).max()))
     track = track * (0.55 * 32767 / peak)
     write_wav(out_wav, track.clip(-32768, 32767).astype("<i2"))
+    # peak normalisation is not loudness: edge-tts speech sits near -20 LUFS, which sounds
+    # quiet next to a normal video track, so measure it with EBU R128 and fix it once.
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", out_wav,
+                    "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-ar", str(RATE),
+                    "-ac", "1", "-c:a", "pcm_s16le", out_wav + ".norm.wav"], check=True)
+    os.replace(out_wav + ".norm.wav", out_wav)
     log(f"D track: {placed} cues on a {video_dur:.0f}s timeline -> {out_wav}")
     return out_wav
 
 
-def mux(video, dub_wav, out_mp4, duck_db):
-    """Duck the original under the dub and mix. sidechaincompress keys off the dub."""
+def mux(video, dub_wav, out_mp4, duck_db, mode="replace"):
+    """Replace the original audio, or (mode="duck") duck it under the dub and mix."""
+    if mode == "replace":
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", video, "-i", dub_wav,
+                        "-map", "0:v", "-map", "1:a", "-c:v", "copy",
+                        "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
+                        out_mp4], check=True)
+        log(f"D mux: {out_mp4} (original audio dropped)")
+        return
     linear = 10 ** (duck_db / 20.0)
     graph = (f"[0:a]aresample=48000[orig];"
              f"[1:a]aresample=48000[dub];"
@@ -295,6 +308,8 @@ def main():
     ap.add_argument("--max-stretch", type=float, default=DEFAULTS["max_stretch"],
                     help="cap on atempo; longer lines are trimmed instead")
     ap.add_argument("--duck-db", type=float, default=-15, help="how much the original drops")
+    ap.add_argument("--mode", choices=("replace", "duck"), default="replace",
+                    help="replace: Chinese only; duck: keep the original underneath")
     ap.add_argument("--rate", default=DEFAULTS["rate"], help="edge-tts speaking rate, e.g. +12%%")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0, help="first N cues only (testing)")
@@ -309,7 +324,7 @@ def main():
     work = os.path.join(args.out, "work")
     os.makedirs(work, exist_ok=True)
     tr = Translator()
-    if not tr.on:
+    if not tr.on and not args.remix:
         sys.exit("no LLM endpoint: set OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL")
 
     if args.transcript:
@@ -338,7 +353,8 @@ def main():
               ensure_ascii=False, indent=1)
     write_triple(cues, os.path.join(args.out, "triple.srt"))
     if not args.no_mux:
-        mux(args.video, dub_wav, os.path.join(args.out, "dubbed.mp4"), args.duck_db)
+        mux(args.video, dub_wav, os.path.join(args.out, "dubbed.mp4"), args.duck_db,
+            args.mode)
 
 
 if __name__ == "__main__":
