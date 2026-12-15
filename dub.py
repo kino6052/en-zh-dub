@@ -18,15 +18,18 @@ import subprocess
 import sys
 import urllib.request
 import wave
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 RATE = 24000
-DEFAULTS = {"voice": "zh-CN-YunxiNeural", "max_stretch": 1.25, "batch": 40,
-            "rate": "+12%"}  # Chinese runs longer than English; start a bit faster
+DEFAULTS = {"voice": "zh-CN-YunxiNeural", "max_stretch": 1.25, "batch": 80,
+            "rate": "+12%", "threads": 4, "jobs": 12}  # Chinese runs longer than English; start a bit faster
+
+
+T0 = __import__("time").time()
 
 
 def log(msg):
-    print(msg, flush=True)
+    print(f"[{__import__('time').time() - T0:6.1f}s] {msg}", flush=True)
 
 
 # ------------------------------------------------------------------ audio in
@@ -61,8 +64,9 @@ def write_wav(path, samples):
 
 
 # ------------------------------------------------------------------ A: asr
-def transcribe(video, workdir, model_name="small"):
-    """English speech -> [{n, start, end, en}]. Word timings are kept for the log."""
+def transcribe(video, workdir, model_name="small", threads=DEFAULTS["threads"], words=False):
+    """English speech -> [{n, start, end, en}]. Word timings only when asked for:
+    the dub never reads them and they cost a second ASR pass."""
     from faster_whisper import WhisperModel
     os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
     import numpy as np
@@ -70,18 +74,19 @@ def transcribe(video, workdir, model_name="small"):
     # hand whisper an array, not a path: this PyAV build rejects faster-whisper's av.open call
     with wave.open(wav, "rb") as w:
         pcm = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
-    model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads)
     segments, _ = model.transcribe(pcm.astype(np.float32) / 32768.0, language="en",
-                                   beam_size=5, vad_filter=True, word_timestamps=True)
+                                   beam_size=5, vad_filter=True, word_timestamps=words)
     cues = []
     for i, s in enumerate(segments, 1):
         text = s.text.strip()
         if not text:
             continue
-        cues.append({"n": i, "start": round(s.start, 3), "end": round(s.end, 3),
-                     "en": text,
-                     "words": [{"w": w.word, "s": round(w.start, 3), "e": round(w.end, 3),
-                                "p": round(w.probability, 3)} for w in (s.words or [])]})
+        cue = {"n": i, "start": round(s.start, 3), "end": round(s.end, 3), "en": text}
+        if words:
+            cue["words"] = [{"w": w.word, "s": round(w.start, 3), "e": round(w.end, 3),
+                             "p": round(w.probability, 3)} for w in (s.words or [])]
+        cues.append(cue)
     log(f"A asr: {len(cues)} cues from {probe(video):.0f}s")
     return cues
 
@@ -215,8 +220,13 @@ def stage_dub(cues, voice, max_stretch, workdir, jobs=4, limit=0, rate=DEFAULTS[
             log(f"C cue {c['n']} failed: {type(e).__name__}")
             return c["n"], None, None
 
+    done = []
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        done = list(pool.map(work_one, work))
+        futures = [pool.submit(work_one, c) for c in work]
+        for i, fut in enumerate(as_completed(futures), 1):
+            done.append(fut.result())
+            if i % 10 == 0 or i == len(work):
+                log(f"C tts: {i}/{len(work)} cues")
     by_n = {c["n"]: c for c in cues}
     for n, wav, meta in done:
         if wav:
@@ -384,7 +394,10 @@ def main():
     ap.add_argument("--mode", choices=("duck", "both", "replace"), default="duck",
                     help="both: Chinese default + original track; replace: Chinese only; duck: mix")
     ap.add_argument("--rate", default=DEFAULTS["rate"], help="edge-tts speaking rate, e.g. +12%%")
-    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--jobs", type=int, default=DEFAULTS["jobs"],
+                    help="parallel translation batches and TTS calls")
+    ap.add_argument("--threads", type=int, default=DEFAULTS["threads"], help="whisper threads")
+    ap.add_argument("--words", action="store_true", help="keep word timings in the transcript")
     ap.add_argument("--limit", type=int, default=0, help="first N cues only (testing)")
     ap.add_argument("--transcript", help="reuse an existing transcript json instead of ASR")
     ap.add_argument("--model", default="small", help="whisper model for English ASR")
@@ -407,7 +420,7 @@ def main():
         cues = cues["cues"] if isinstance(cues, dict) else cues
         log(f"A asr: reused {len(cues)} cues from {args.transcript}")
     else:
-        cues = transcribe(args.video, work, args.model)
+        cues = transcribe(args.video, work, args.model, args.threads, args.words)
     if args.limit:
         cues = cues[:args.limit]
 
@@ -419,7 +432,13 @@ def main():
             c["dub"] = {"wav": c["dub"]["wav"]} if c.get("dub") else {}
         log(f"C tts: --remix, reusing {sum(1 for c in cues if c.get('dub'))} fitted cues")
     else:
+        ctx_path = os.path.join(args.out, "context.txt")
+    if os.path.exists(ctx_path) and os.path.getsize(ctx_path) > 20:
+        ctx = open(ctx_path, encoding="utf-8").read()
+        log("B context: cached")
+    else:
         ctx = context_of(cues, tr)
+        open(ctx_path, "w", encoding="utf-8").write(ctx)
         log("B context: " + " ".join(ctx.split())[:160])
         cues = stage_translate(cues, ctx, tr, jobs=args.jobs)
         cues = stage_dub(cues, args.voice, args.max_stretch, work, jobs=args.jobs, rate=args.rate)
