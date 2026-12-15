@@ -339,6 +339,21 @@ def mux(video, dub_wav, out_mp4, duck_db, mode="replace"):
     log(f"D mux: {out_mp4}")
 
 
+def write_english(cues, outdir):
+    """Plain English transcript: timed SRT, plain text, and the cue JSON the rest reuses."""
+    def ts(t):
+        return f"{int(t // 3600):02d}:{int(t % 3600 // 60):02d}:{t % 60:06.3f}".replace(".", ",")
+
+    srt = "\n".join(f"{c['n']}\n{ts(c['start'])} --> {ts(c['end'])}\n{c['en']}\n"
+                     for c in cues if c.get("en"))
+    txt = "\n".join(c["en"] for c in cues if c.get("en"))
+    open(os.path.join(outdir, "transcript.srt"), "w", encoding="utf-8").write(srt)
+    open(os.path.join(outdir, "transcript.txt"), "w", encoding="utf-8").write(txt + "\n")
+    json.dump({"cues": cues}, open(os.path.join(outdir, "transcript.json"), "w", encoding="utf-8"),
+              ensure_ascii=False, indent=1)
+    log(f"A transcript: {len(cues)} cues, {sum(len(c['en'].split()) for c in cues)} words -> transcript.srt/.txt")
+
+
 def write_triple(cues, path):
     """The three parallel texts: Chinese, pinyin, English — one SRT, three lines per cue."""
     from pypinyin import pinyin, Style
@@ -374,6 +389,8 @@ def main():
     ap.add_argument("--transcript", help="reuse an existing transcript json instead of ASR")
     ap.add_argument("--model", default="small", help="whisper model for English ASR")
     ap.add_argument("--no-mux", action="store_true")
+    ap.add_argument("--asr-only", action="store_true",
+                    help="stop after ASR: write transcript.srt/.txt/.json, no translation or TTS")
     ap.add_argument("--remix", action="store_true",
                     help="skip translate and tts, reuse dub.json cue audio (fast iteration on levels)")
     args = ap.parse_args()
@@ -382,7 +399,7 @@ def main():
     work = os.path.join(args.out, "work")
     os.makedirs(work, exist_ok=True)
     tr = Translator()
-    if not tr.on and not args.remix:
+    if not tr.on and not (args.remix or args.asr_only):
         sys.exit("no LLM endpoint: set OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL")
 
     if args.transcript:
@@ -394,6 +411,9 @@ def main():
     if args.limit:
         cues = cues[:args.limit]
 
+    if args.asr_only:
+        write_english(cues, args.out)
+        return
     if args.remix:
         for c in cues:
             c["dub"] = {"wav": c["dub"]["wav"]} if c.get("dub") else {}
